@@ -5,6 +5,9 @@ export interface TranslatorInstance {
   translate: (text: string) => Promise<string>
   // 可选的流式翻译 API（不同实现形态不一致）
   translateStreaming?: (text: string) => unknown
+  destroy?: () => void
+  measureInputUsage?: (text: string) => Promise<number>
+  inputQuota?: number
 }
 
 export const STREAMING_LENGTH_THRESHOLD = 500 // 文本较长时启用流式

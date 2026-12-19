@@ -31,6 +31,13 @@ import {
   STREAMING_LENGTH_THRESHOLD,
   type TranslatorInstance,
 } from '@/shared/streaming'
+import {
+  evictTranslatorPool,
+  readTranslatorAvailability,
+  resolveLanguageDetectorFactory,
+  resolveTranslatorAdapter,
+  translateWithQuota,
+} from '@/shared/translatorApi'
 import { isRTLLanguage } from '@/utils/rtl'
 
 function tCS(key: string, substitutions?: Array<string | number>): string {
@@ -367,14 +374,17 @@ interface TranslatorStatic {
   availability: (opts?: {
     sourceLanguage?: LanguageCode
     targetLanguage?: LanguageCode
-  }) => Promise<'unknown' | 'available' | 'downloadable' | 'unavailable'>
+  }) => Promise<'unknown' | 'available' | 'downloadable' | 'downloading' | 'unavailable'>
   create: (opts: TranslatorCreateOptions) => Promise<TranslatorInstance>
 }
 
-// 适配不同浏览器实现（历史/新规范）：
-// - 旧提案：window.Translator.create(...)
-// - 新提案：window.translation.createTranslator(...)
+// Current Chrome: Translator.create / Translator.availability.
+// Fallbacks: window.ai.translator (Chrome 138-era) and translation.createTranslator.
 type TranslatorStaticAdapter = {
+  availability?: (opts: {
+    sourceLanguage: LanguageCode
+    targetLanguage: LanguageCode
+  }) => Promise<string>
   create: (opts: TranslatorCreateOptions) => Promise<TranslatorInstance>
 }
 
@@ -383,15 +393,7 @@ type WindowTranslationAPI = {
 }
 
 function directResolveTranslatorAdapter(): TranslatorStaticAdapter | null {
-  const legacy = window.Translator
-  if (legacy && typeof legacy.create === 'function') {
-    return { create: legacy.create.bind(legacy) }
-  }
-  const modern = window.translation
-  if (modern && typeof modern.createTranslator === 'function') {
-    return { create: modern.createTranslator.bind(modern) }
-  }
-  return null
+  return resolveTranslatorAdapter()
 }
 
 async function resolveTranslatorAdapterWithRetry(
@@ -573,7 +575,15 @@ async function bridgeWarmTranslatorPair(
 }
 
 // Language Detector API 类型声明（参考文档 https://developer.chrome.com/docs/ai/language-detection?hl=zh-cn）
-type AvailabilityState = 'unknown' | 'available' | 'downloadable' | 'unavailable'
+type AvailabilityState =
+  | 'unknown'
+  | 'available'
+  | 'downloadable'
+  | 'downloading'
+  | 'unavailable'
+  | 'readily'
+  | 'after-download'
+  | 'no'
 
 interface LanguageDetectorDownloadProgressEvent extends Event {
   loaded?: number // 0..1
@@ -600,6 +610,10 @@ interface LanguageDetectorStatic {
   create: (opts?: {
     monitor?: (m: LanguageDetectorMonitor) => void
   }) => Promise<LanguageDetectorInstance>
+}
+
+function getLanguageDetectorApi(): LanguageDetectorStatic | undefined {
+  return (resolveLanguageDetectorFactory() as LanguageDetectorStatic | null) ?? undefined
 }
 
 // 避免与其他文件的全局 Window 扩展冲突，这里不增强 Window 类型，使用 any 访问
@@ -1191,6 +1205,10 @@ declare global {
     Translator?: TranslatorStatic
     translation?: WindowTranslationAPI
     LanguageDetector?: LanguageDetectorStatic
+    ai?: {
+      translator?: TranslatorStatic
+      languageDetector?: LanguageDetectorStatic
+    }
     __nativeTranslateAdapter?: TranslatorStaticAdapter
     __nativeLanguageDetector?: LanguageDetectorInstance
     __nativeTranslatePool?: Map<string, TranslatorInstance>
@@ -2958,12 +2976,12 @@ async function translateLineWithStreamingSupport(
         // ignore and fallback
       }
       if (received && partial) return partial
-      const out = await translator.translate(line)
+      const out = await translateWithQuota(translator, line)
       onPartial?.(out)
       return out
     }
     // 无流式或不满足阈值，则直接一次性
-    const out = await translator.translate(line)
+    const out = await translateWithQuota(translator, line)
     onPartial?.(out)
     return out
   }
@@ -4627,6 +4645,8 @@ async function getOrCreateTranslator(
   if (inFlight) return inFlight
 
   const creation = (async () => {
+    const availability = await readTranslatorAvailability(adapter, sourceLanguage, targetLanguage)
+    if (availability === 'unavailable') throw new Error('Translator API unavailable')
     let lastPct = 0
     const translator = await adapter.create({
       sourceLanguage,
@@ -4645,11 +4665,7 @@ async function getOrCreateTranslator(
     })
     if (translator.ready) await translator.ready
     pool.set(pairKey, translator)
-    while (pool.size > MAX_TRANSLATOR_POOL_ENTRIES) {
-      const oldestKey = pool.keys().next().value
-      if (oldestKey === undefined) break
-      pool.delete(oldestKey)
-    }
+    evictTranslatorPool(pool, MAX_TRANSLATOR_POOL_ENTRIES)
     await markPairReady(sourceLanguage, targetLanguage)
     return translator
   })()
@@ -4764,7 +4780,7 @@ function buildDetectionSample(maxChars = 4000): string {
 async function getOrCreateLanguageDetector(
   onProgress?: (pct: number) => void,
 ): Promise<LanguageDetectorInstance> {
-  const api = window.LanguageDetector
+  const api = getLanguageDetectorApi()
   if (!api) throw new Error('Language Detector API unavailable')
   const cached = window.__nativeLanguageDetector
   if (cached) return cached
@@ -4794,12 +4810,12 @@ async function detectSourceLanguageForPage(onProgress?: (pct: number) => void): 
   lang: LanguageCode
   confidence: number
 } | null> {
-  const api = window.LanguageDetector
+  const api = getLanguageDetectorApi()
   if (!api) return null
   try {
     const state = await api.availability()
     // 如果尚未下载模型，则创建时会触发下载
-    if (state === 'unavailable') return null
+    if (state === 'unavailable' || state === 'no') return null
   } catch (_e) {}
 
   const sample = buildDetectionSample()

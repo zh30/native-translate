@@ -12,7 +12,15 @@ Do not tag a version until that section lists every user-facing change that ship
 
 ### Changed
 
+- Built-in AI calls now prefer the current Chrome globals (`Translator`, `LanguageDetector`, `LanguageModel`, `Summarizer`) with `availability()` checks, download `monitor`s, and `destroy()` on pooled sessions. Legacy `window.ai.*` and `translation.createTranslator` remain as fallbacks. `minimum_chrome_version` stays 138.
+- LanguageModel `availability()` now receives the same `expectedInputs` / `expectedOutputs` used at session creation. Summarizer sessions pass `expectedInputLanguages` and `outputLanguage`.
 - Dependencies bumped to latest compatible releases (React 19.3, Radix UI minors, Rspack 2.2.9, Vitest 5.0.4, Biome 2.5.15, lucide-react 1.57, **pnpm 12.11.2**). Requires Node `>=22.19` (jsdom → undici). Lockfile regenerated under pnpm 12 supply-chain checks; `react@19.3.1` / `react-dom@19.3.1` listed in `minimumReleaseAgeExclude`.
+
+### Performance
+
+- Reuse Translator instances per language pair and destroy them when the pool evicts or the page is hidden.
+- Reuse LanguageModel sessions by cloning a pooled base session for one-shot Nano tasks, then destroy the clone.
+- Chunk Translator input when `measureInputUsage()` exceeds `inputQuota`.
 
 ## [3.2.1] - 2026-09-04
 

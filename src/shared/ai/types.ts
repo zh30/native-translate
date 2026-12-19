@@ -137,6 +137,7 @@ export interface LanguageModelLike {
   clone?: () => Promise<LanguageModelLike>
   destroy?: () => void
   measureInputUsage?: (input: unknown) => Promise<number>
+  measureContextUsage?: (input: unknown) => Promise<number>
   inputQuota?: number
   contextUsage?: number
   contextWindow?: number

@@ -158,11 +158,27 @@ export async function probeAiCapabilities(options?: {
   }
 
   const apis = getWindowApis()
+  const textSession = {
+    expectedInputs: [{ type: 'text', languages: ['en'] }],
+    expectedOutputs: [{ type: 'text', languages: ['en'] }],
+  }
   const [summarizer, languageModel, image, audio] = await Promise.all([
-    probeOne(apis.Summarizer, { type: 'key-points', format: 'markdown', length: 'medium' }),
-    probeOne(apis.LanguageModel),
-    probeOne(apis.LanguageModel, { expectedInputs: [{ type: 'image' }] }),
-    probeOne(apis.LanguageModel, { expectedInputs: [{ type: 'audio' }] }),
+    probeOne(apis.Summarizer, {
+      type: 'key-points',
+      format: 'markdown',
+      length: 'medium',
+      expectedInputLanguages: ['en'],
+      outputLanguage: 'en',
+    }),
+    probeOne(apis.LanguageModel, textSession),
+    probeOne(apis.LanguageModel, {
+      expectedInputs: [{ type: 'image' }, { type: 'text', languages: ['en'] }],
+      expectedOutputs: [{ type: 'text', languages: ['en'] }],
+    }),
+    probeOne(apis.LanguageModel, {
+      expectedInputs: [{ type: 'audio' }],
+      expectedOutputs: [{ type: 'text', languages: ['en'] }],
+    }),
   ])
 
   const base = { summarizer, languageModel, image, audio, progress: options?.progress }

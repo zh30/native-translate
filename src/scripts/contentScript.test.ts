@@ -6384,6 +6384,26 @@ describe('content script DOM translation helpers', () => {
     hint.remove()
   })
 
+  it('uses Translator.create for full page translation when the global API is present', async () => {
+    document.documentElement.setAttribute('lang', 'en')
+    document.body.innerHTML = '<main><p>Readable paragraph for translation coverage.</p></main>'
+
+    const testables = await loadContentScriptTestables()
+    const create = vi.fn(async () => ({
+      translate: async (text: string) => `translated: ${text}`,
+    }))
+    vi.stubGlobal('Translator', {
+      availability: vi.fn(async () => 'available'),
+      create,
+    })
+
+    await testables.translateFullPageAutoDetect('zh')
+
+    const translated = document.querySelector('.native-translate-translation')
+    expect(translated).toHaveTextContent('translated: Readable paragraph for translation coverage.')
+    expect(create).toHaveBeenCalled()
+  })
+
   it('uses the modern translation API for full page translation when legacy Translator is absent', async () => {
     document.documentElement.setAttribute('lang', 'en')
     document.body.innerHTML = '<main><p>Readable paragraph for translation coverage.</p></main>'
