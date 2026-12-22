@@ -1,29 +1,18 @@
+import {
+  destroyTranslator,
+  evictTranslatorPool,
+  readTranslatorAvailability,
+  resolveTranslatorAdapter,
+  type TranslatorInstance,
+  translateWithQuota,
+} from '@/shared/translatorApi'
+
 const BRIDGE_REQ_TYPE = '__NT_BRIDGE_REQ'
 const BRIDGE_RES_TYPE = '__NT_BRIDGE_RES'
 const MAX_TRANSLATOR_POOL_ENTRIES = 12
 
-interface TranslatorInstance {
-  ready?: Promise<void>
-  translate(text: string): Promise<string>
-}
-
-interface TranslatorCreateOptions {
-  sourceLanguage: string
-  targetLanguage: string
-}
-
-interface TranslatorStaticLegacy {
-  create(options: TranslatorCreateOptions): Promise<TranslatorInstance>
-}
-
-interface TranslatorStaticModern {
-  createTranslator(options: TranslatorCreateOptions): Promise<TranslatorInstance>
-}
-
 type PageBridgeWindow = Window &
   typeof globalThis & {
-    Translator?: TranslatorStaticLegacy
-    translation?: TranslatorStaticModern
     __nativeTranslateBridgeInit?: boolean
     __nativeTranslateBridgePool?: Map<string, TranslatorInstance>
   }
@@ -35,19 +24,6 @@ interface BridgeRequest {
   source: string
   target: string
   text?: string
-}
-
-function resolveAdapter(): {
-  create(options: TranslatorCreateOptions): Promise<TranslatorInstance>
-} | null {
-  const win = window as PageBridgeWindow
-  if (win.Translator && typeof win.Translator.create === 'function') {
-    return { create: win.Translator.create.bind(win.Translator) }
-  }
-  if (win.translation && typeof win.translation.createTranslator === 'function') {
-    return { create: win.translation.createTranslator.bind(win.translation) }
-  }
-  return null
 }
 
 async function getTranslator(sourceLanguage: string, targetLanguage: string) {
@@ -64,8 +40,10 @@ async function getTranslator(sourceLanguage: string, targetLanguage: string) {
     return existing
   }
 
-  const adapter = resolveAdapter()
+  const adapter = resolveTranslatorAdapter()
   if (!adapter) throw new Error('Translator API unavailable')
+  const availability = await readTranslatorAvailability(adapter, sourceLanguage, targetLanguage)
+  if (availability === 'unavailable') throw new Error('Translator API unavailable')
   const translator = await adapter.create({ sourceLanguage, targetLanguage })
   if (translator.ready) {
     try {
@@ -75,11 +53,7 @@ async function getTranslator(sourceLanguage: string, targetLanguage: string) {
     }
   }
   pool.set(key, translator)
-  while (pool.size > MAX_TRANSLATOR_POOL_ENTRIES) {
-    const oldest = pool.keys().next().value
-    if (oldest === undefined) break
-    pool.delete(oldest)
-  }
+  evictTranslatorPool(pool, MAX_TRANSLATOR_POOL_ENTRIES)
   return translator
 }
 
@@ -117,7 +91,7 @@ if (!win.__nativeTranslateBridgeInit) {
             return
           }
           if (typeof data.text !== 'string') throw new Error('bridge_missing_text')
-          const result = await translator.translate(data.text)
+          const result = await translateWithQuota(translator, data.text)
           window.postMessage({ type: BRIDGE_RES_TYPE, id: data.id, ok: true, result }, '*')
         } catch (error) {
           const message = errorToMessage(error)
@@ -136,3 +110,10 @@ if (!win.__nativeTranslateBridgeInit) {
     { capture: false },
   )
 }
+
+window.addEventListener('pagehide', () => {
+  const pool = (window as PageBridgeWindow).__nativeTranslateBridgePool
+  if (!pool) return
+  for (const translator of pool.values()) destroyTranslator(translator)
+  pool.clear()
+})

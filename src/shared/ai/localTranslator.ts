@@ -1,20 +1,16 @@
 import type { TranslateFn } from '@/shared/ai/types'
 import type { LanguageCode } from '@/shared/languages'
+import {
+  evictTranslatorPool,
+  readTranslatorAvailability,
+  resolveTranslatorAdapter,
+  type TranslatorInstance,
+  translateWithQuota,
+} from '@/shared/translatorApi'
 
-interface TranslatorInstance {
-  ready?: Promise<void>
-  translate: (text: string) => Promise<string>
-}
-
-interface TranslatorStatic {
-  create?: (opts: { sourceLanguage: string; targetLanguage: string }) => Promise<TranslatorInstance>
-  createTranslator?: (opts: {
-    sourceLanguage: string
-    targetLanguage: string
-  }) => Promise<TranslatorInstance>
-}
-
+const MAX_TRANSLATOR_CACHE_ENTRIES = 8
 const cache = new Map<string, TranslatorInstance>()
+const pending = new Map<string, Promise<TranslatorInstance | null>>()
 
 async function createTranslator(
   sourceLanguage: string,
@@ -22,28 +18,38 @@ async function createTranslator(
 ): Promise<TranslatorInstance | null> {
   const key = `${sourceLanguage}->${targetLanguage}`
   const existing = cache.get(key)
-  if (existing) return existing
-  const w = globalThis as typeof globalThis & {
-    Translator?: TranslatorStatic
-    translation?: TranslatorStatic
+  if (existing) {
+    cache.delete(key)
+    cache.set(key, existing)
+    return existing
   }
-  const api = w.Translator ?? w.translation
-  if (!api) return null
-  const instance = api.create
-    ? await api.create({ sourceLanguage, targetLanguage })
-    : api.createTranslator
-      ? await api.createTranslator({ sourceLanguage, targetLanguage })
-      : null
-  if (!instance) return null
-  if (instance.ready) {
-    try {
-      await instance.ready
-    } catch {
-      // translate() will surface the real error
+  const inFlight = pending.get(key)
+  if (inFlight) return inFlight
+
+  const creation = (async () => {
+    const adapter = resolveTranslatorAdapter()
+    if (!adapter) return null
+    const availability = await readTranslatorAvailability(adapter, sourceLanguage, targetLanguage)
+    if (availability === 'unavailable') return null
+    const instance = await adapter.create({ sourceLanguage, targetLanguage })
+    if (instance.ready) {
+      try {
+        await instance.ready
+      } catch {
+        // translate() will surface the real error
+      }
     }
+    cache.set(key, instance)
+    evictTranslatorPool(cache, MAX_TRANSLATOR_CACHE_ENTRIES)
+    return instance
+  })()
+
+  pending.set(key, creation)
+  try {
+    return await creation
+  } finally {
+    if (pending.get(key) === creation) pending.delete(key)
   }
-  cache.set(key, instance)
-  return instance
 }
 
 export const translateWithLocalTranslator: TranslateFn = async (
@@ -55,5 +61,5 @@ export const translateWithLocalTranslator: TranslateFn = async (
   if (sourceLanguage === targetLanguage) return text
   const translator = await createTranslator(sourceLanguage, targetLanguage as LanguageCode)
   if (!translator) return text
-  return translator.translate(text)
+  return translateWithQuota(translator, text)
 }

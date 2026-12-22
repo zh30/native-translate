@@ -78,6 +78,8 @@ interface SummarizerStatic {
     format?: string
     length?: string
     outputLanguage?: string
+    expectedInputLanguages?: string[]
+    expectedContextLanguages?: string[]
     monitor?: CreateOptions['monitor']
   }) => Promise<SummarizerLike>
 }
@@ -151,7 +153,12 @@ async function ensureSummarizer(options: {
     format: 'markdown',
     length: options.length,
   }
-  const withLang = { ...baseOpts, outputLanguage: options.outputLanguage }
+  const withLang = {
+    ...baseOpts,
+    outputLanguage: options.outputLanguage,
+    expectedInputLanguages: options.outputLanguage ? [options.outputLanguage, 'en'] : ['en'],
+    expectedContextLanguages: ['en'],
+  }
   const withLangStatus = await readAvailabilityStatus(api.availability, withLang)
   if (!shouldCreateDespiteAvailability(withLangStatus)) {
     const baseStatus = await readAvailabilityStatus(api.availability, baseOpts)
@@ -162,6 +169,45 @@ async function ensureSummarizer(options: {
     return await api.create(withLang)
   } catch {
     return api.create(baseOpts)
+  }
+}
+
+async function withLanguageModelSession<T>(
+  options: CreateOptions,
+  run: (session: LanguageModelLike) => Promise<T>,
+): Promise<T> {
+  const key = sessionKey([
+    'oneshot',
+    JSON.stringify(options.expectedInputs ?? []),
+    JSON.stringify(options.expectedOutputs ?? []),
+    options.initialPrompts?.[0]?.content ?? '',
+    String(options.temperature ?? ''),
+  ])
+  const base = languageModelPool.get(key)
+  if (base && typeof base.clone === 'function') {
+    const cloned = await base.clone()
+    try {
+      return await run(cloned)
+    } finally {
+      cloned.destroy?.()
+    }
+  }
+
+  const session = base ?? (await ensureLanguageModel(options))
+  if (typeof session.clone === 'function') {
+    languageModelPool.set(key, session)
+    const cloned = await session.clone()
+    try {
+      return await run(cloned)
+    } finally {
+      cloned.destroy?.()
+    }
+  }
+
+  try {
+    return await run(session)
+  } finally {
+    session.destroy?.()
   }
 }
 
@@ -202,11 +248,22 @@ export function readSessionUsage(
   session: LanguageModelLike | undefined,
 ): { contextUsage: number; contextWindow: number } | undefined {
   if (!session) return undefined
-  if (typeof session.contextUsage !== 'number' || typeof session.contextWindow !== 'number') {
+  const usage =
+    typeof session.contextUsage === 'number'
+      ? session.contextUsage
+      : typeof (session as { inputUsage?: number }).inputUsage === 'number'
+        ? (session as { inputUsage?: number }).inputUsage
+        : undefined
+  const windowSize =
+    typeof session.contextWindow === 'number'
+      ? session.contextWindow
+      : typeof session.inputQuota === 'number'
+        ? session.inputQuota
+        : undefined
+  if (typeof usage !== 'number' || typeof windowSize !== 'number' || windowSize <= 0) {
     return undefined
   }
-  if (session.contextWindow <= 0) return undefined
-  return { contextUsage: session.contextUsage, contextWindow: session.contextWindow }
+  return { contextUsage: usage, contextWindow: windowSize }
 }
 
 export function shouldCompactSession(usage?: {
@@ -344,17 +401,20 @@ async function executeExplain(
     text: task.text,
     contextText: task.contextText,
   })
-  const session = await ensureLanguageModel({
-    expectedInputs: [{ type: 'text', languages: [chain.nanoLanguage] }],
-    expectedOutputs: [{ type: 'text', languages: [chain.nanoLanguage] }],
-    initialPrompts: [{ role: 'system', content: prompt.system }],
-    temperature: 0.4,
-  })
-  const raw = await promptModel(session, prompt.user, {
-    signal: options?.signal,
-    responseConstraint: EXPLAIN_V1_SCHEMA,
-    onChunk: options?.onChunk,
-  })
+  const raw = await withLanguageModelSession(
+    {
+      expectedInputs: [{ type: 'text', languages: [chain.nanoLanguage] }],
+      expectedOutputs: [{ type: 'text', languages: [chain.nanoLanguage] }],
+      initialPrompts: [{ role: 'system', content: prompt.system }],
+      temperature: 0.4,
+    },
+    (session) =>
+      promptModel(session, prompt.user, {
+        signal: options?.signal,
+        responseConstraint: EXPLAIN_V1_SCHEMA,
+        onChunk: options?.onChunk,
+      }),
+  )
   const parsed = parseExplainResult(raw)
   parsed.explanation = await applyLanguageChain(
     parsed.explanation,
@@ -379,14 +439,17 @@ async function executePolish(
     tone: task.tone,
     text: task.text,
   })
-  const session = await ensureLanguageModel({
-    expectedOutputs: [{ type: 'text', languages: [chain.nanoLanguage] }],
-    initialPrompts: [{ role: 'system', content: prompt.system }],
-  })
-  const raw = await promptModel(session, prompt.user, {
-    signal: options?.signal,
-    onChunk: options?.onChunk,
-  })
+  const raw = await withLanguageModelSession(
+    {
+      expectedOutputs: [{ type: 'text', languages: [chain.nanoLanguage] }],
+      initialPrompts: [{ role: 'system', content: prompt.system }],
+    },
+    (session) =>
+      promptModel(session, prompt.user, {
+        signal: options?.signal,
+        onChunk: options?.onChunk,
+      }),
+  )
   const text = await applyLanguageChain(raw, task.targetLanguage, translateWithLocalTranslator)
   return { text }
 }
@@ -395,15 +458,18 @@ async function executeProofread(
   task: Extract<AiTask, { kind: 'proofread' }>,
   options?: { signal?: AbortSignal; onChunk?: (delta: string) => void },
 ): Promise<unknown> {
-  const session = await ensureLanguageModel({
-    initialPrompts: [{ role: 'system', content: PROOFREAD_V1_SYSTEM }],
-    temperature: 0,
-  })
-  const raw = await promptModel(session, task.text, {
-    signal: options?.signal,
-    responseConstraint: PROOFREAD_V1_SCHEMA,
-    onChunk: options?.onChunk,
-  })
+  const raw = await withLanguageModelSession(
+    {
+      initialPrompts: [{ role: 'system', content: PROOFREAD_V1_SYSTEM }],
+      temperature: 0,
+    },
+    (session) =>
+      promptModel(session, task.text, {
+        signal: options?.signal,
+        responseConstraint: PROOFREAD_V1_SCHEMA,
+        onChunk: options?.onChunk,
+      }),
+  )
   return parseProofreadResult(raw)
 }
 
@@ -412,21 +478,24 @@ async function executeOcr(
   options?: { signal?: AbortSignal; onChunk?: (delta: string) => void },
 ): Promise<unknown> {
   const chain = resolveLanguageChain(task.targetLanguage)
-  const session = await ensureLanguageModel({
-    expectedInputs: [{ type: 'image' }, { type: 'text' }],
-    expectedOutputs: [{ type: 'text', languages: [chain.nanoLanguage] }],
-    initialPrompts: [
-      { role: 'system', content: renderOcrPrompt(nanoLanguageLabel(chain.nanoLanguage)) },
-    ],
-  })
-  const raw = await promptModel(
-    session,
-    [multimodalImagePart(task.imageDataUrl), 'Extract and translate the text.'],
+  const raw = await withLanguageModelSession(
     {
-      signal: options?.signal,
-      responseConstraint: OCR_TRANSLATE_V1_SCHEMA,
-      onChunk: options?.onChunk,
+      expectedInputs: [{ type: 'image' }, { type: 'text' }],
+      expectedOutputs: [{ type: 'text', languages: [chain.nanoLanguage] }],
+      initialPrompts: [
+        { role: 'system', content: renderOcrPrompt(nanoLanguageLabel(chain.nanoLanguage)) },
+      ],
     },
+    (session) =>
+      promptModel(
+        session,
+        [multimodalImagePart(task.imageDataUrl), 'Extract and translate the text.'],
+        {
+          signal: options?.signal,
+          responseConstraint: OCR_TRANSLATE_V1_SCHEMA,
+          onChunk: options?.onChunk,
+        },
+      ),
   )
   const parsed = parseOcrTranslateResult(raw)
   if (chain.needsTranslation) {
@@ -534,15 +603,18 @@ async function executePickWords(
     outputLanguage: nanoLanguageLabel(chain.nanoLanguage),
     text: task.text,
   })
-  const session = await ensureLanguageModel({
-    initialPrompts: [{ role: 'system', content: prompt.system }],
-    temperature: 0.2,
-  })
-  const raw = await promptModel(session, prompt.user, {
-    signal: options?.signal,
-    responseConstraint: PICK_WORDS_V1_SCHEMA,
-    onChunk: options?.onChunk,
-  })
+  const raw = await withLanguageModelSession(
+    {
+      initialPrompts: [{ role: 'system', content: prompt.system }],
+      temperature: 0.2,
+    },
+    (session) =>
+      promptModel(session, prompt.user, {
+        signal: options?.signal,
+        responseConstraint: PICK_WORDS_V1_SCHEMA,
+        onChunk: options?.onChunk,
+      }),
+  )
   const parsed = parsePickWordsResult(raw)
   for (const word of parsed.words) {
     word.meaning = await applyLanguageChain(
@@ -564,13 +636,16 @@ async function executeDefineWord(
     word: task.word,
     sentence: task.sentence,
   })
-  const session = await ensureLanguageModel({
-    initialPrompts: [{ role: 'system', content: prompt.system }],
-  })
-  const raw = await promptModel(session, prompt.user, {
-    signal: options?.signal,
-    onChunk: options?.onChunk,
-  })
+  const raw = await withLanguageModelSession(
+    {
+      initialPrompts: [{ role: 'system', content: prompt.system }],
+    },
+    (session) =>
+      promptModel(session, prompt.user, {
+        signal: options?.signal,
+        onChunk: options?.onChunk,
+      }),
+  )
   const text = await applyLanguageChain(raw, task.targetLanguage, translateWithLocalTranslator)
   return { text }
 }
@@ -580,16 +655,19 @@ async function executeTranscribe(
   options?: { signal?: AbortSignal; onChunk?: (delta: string) => void },
 ): Promise<unknown> {
   const chain = resolveLanguageChain(task.targetLanguage)
-  const session = await ensureLanguageModel({
-    expectedInputs: [{ type: 'audio' }],
-    expectedOutputs: [{ type: 'text', languages: [chain.nanoLanguage] }],
-    initialPrompts: [{ role: 'system', content: TRANSCRIBE_V1_SYSTEM }],
-  })
-  const raw = await promptModel(session, [multimodalAudioPart(task.audio)], {
-    signal: options?.signal,
-    responseConstraint: TRANSCRIBE_V1_SCHEMA,
-    onChunk: options?.onChunk,
-  })
+  const raw = await withLanguageModelSession(
+    {
+      expectedInputs: [{ type: 'audio' }],
+      expectedOutputs: [{ type: 'text', languages: [chain.nanoLanguage] }],
+      initialPrompts: [{ role: 'system', content: TRANSCRIBE_V1_SYSTEM }],
+    },
+    (session) =>
+      promptModel(session, [multimodalAudioPart(task.audio)], {
+        signal: options?.signal,
+        responseConstraint: TRANSCRIBE_V1_SCHEMA,
+        onChunk: options?.onChunk,
+      }),
+  )
   const parsed = parseTranscribeResult(raw)
   const joined = parsed.segments.map((item) => item.text).join(' ')
   parsed.translation = await applyLanguageChain(
@@ -605,44 +683,48 @@ async function executeExtract(
   options?: { signal?: AbortSignal; onChunk?: (delta: string) => void },
 ): Promise<unknown> {
   const chain = resolveLanguageChain(task.targetLanguage)
-  const session = await ensureLanguageModel({
-    expectedOutputs: [{ type: 'text', languages: [chain.nanoLanguage] }],
-    temperature: 0,
-  })
-  let entity = task.entity
-  if (entity === 'auto') {
-    const classify = renderExtractClassifyPrompt(task.text)
-    const classified = await promptModel(session, `${classify.system}\n\n${classify.user}`, {
-      signal: options?.signal,
-      responseConstraint: EXTRACT_CLASSIFY_V1_SCHEMA,
-    })
-    entity = parseExtractClassification(classified)
-  }
-  if (entity === 'none') return { type: 'none' }
-  const schema =
-    entity === 'event'
-      ? EXTRACT_EVENT_V1_SCHEMA
-      : entity === 'contact'
-        ? EXTRACT_CONTACT_V1_SCHEMA
-        : EXTRACT_PRODUCT_V1_SCHEMA
-  const prompt = renderExtractFieldsPrompt({
-    entity,
-    outputLanguage: nanoLanguageLabel(chain.nanoLanguage),
-    text: task.text,
-  })
-  const raw = await promptModel(session, `${prompt.system}\n\n${prompt.user}`, {
-    signal: options?.signal,
-    responseConstraint: schema,
-    onChunk: options?.onChunk,
-  })
-  const parsed = parseExtractResult(raw, entity)
-  if (parsed.type === 'none') return parsed
-  const fields = extractFieldsToChain(parsed.type)
-  return applyLanguageChainFields(
-    parsed as unknown as Record<string, unknown>,
-    fields,
-    task.targetLanguage,
-    translateWithLocalTranslator,
+  return withLanguageModelSession(
+    {
+      expectedOutputs: [{ type: 'text', languages: [chain.nanoLanguage] }],
+      temperature: 0,
+    },
+    async (session) => {
+      let entity = task.entity
+      if (entity === 'auto') {
+        const classify = renderExtractClassifyPrompt(task.text)
+        const classified = await promptModel(session, `${classify.system}\n\n${classify.user}`, {
+          signal: options?.signal,
+          responseConstraint: EXTRACT_CLASSIFY_V1_SCHEMA,
+        })
+        entity = parseExtractClassification(classified)
+      }
+      if (entity === 'none') return { type: 'none' }
+      const schema =
+        entity === 'event'
+          ? EXTRACT_EVENT_V1_SCHEMA
+          : entity === 'contact'
+            ? EXTRACT_CONTACT_V1_SCHEMA
+            : EXTRACT_PRODUCT_V1_SCHEMA
+      const prompt = renderExtractFieldsPrompt({
+        entity,
+        outputLanguage: nanoLanguageLabel(chain.nanoLanguage),
+        text: task.text,
+      })
+      const raw = await promptModel(session, `${prompt.system}\n\n${prompt.user}`, {
+        signal: options?.signal,
+        responseConstraint: schema,
+        onChunk: options?.onChunk,
+      })
+      const parsed = parseExtractResult(raw, entity)
+      if (parsed.type === 'none') return parsed
+      const fields = extractFieldsToChain(parsed.type)
+      return applyLanguageChainFields(
+        parsed as unknown as Record<string, unknown>,
+        fields,
+        task.targetLanguage,
+        translateWithLocalTranslator,
+      )
+    },
   )
 }
 
@@ -656,14 +738,17 @@ async function executeSuggestQuestions(
     title: task.title,
     digest: task.digest,
   })
-  const session = await ensureLanguageModel({
-    initialPrompts: [{ role: 'system', content: prompt.system }],
-  })
-  const raw = await promptModel(session, prompt.user, {
-    signal: options?.signal,
-    responseConstraint: SUGGEST_QUESTIONS_V1_SCHEMA,
-    onChunk: options?.onChunk,
-  })
+  const raw = await withLanguageModelSession(
+    {
+      initialPrompts: [{ role: 'system', content: prompt.system }],
+    },
+    (session) =>
+      promptModel(session, prompt.user, {
+        signal: options?.signal,
+        responseConstraint: SUGGEST_QUESTIONS_V1_SCHEMA,
+        onChunk: options?.onChunk,
+      }),
+  )
   return parseSuggestQuestionsResult(raw)
 }
 
