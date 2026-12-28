@@ -1,3 +1,9 @@
+import {
+  joinTranslationChunks,
+  normalizeTranslatedText,
+  splitTextForTranslatorQuota,
+} from '@/shared/translationText'
+
 export type BuiltInAvailability =
   | 'unavailable'
   | 'downloadable'
@@ -43,8 +49,9 @@ interface TranslatorFactory {
 }
 
 interface LanguageDetectorFactory {
-  availability?: () => Promise<string>
+  availability?: (options?: { expectedInputLanguages?: string[] }) => Promise<string>
   create?: (options?: {
+    expectedInputLanguages?: string[]
     monitor?: (monitor: TranslatorMonitor) => void
   }) => Promise<LanguageDetectorInstance>
 }
@@ -178,36 +185,29 @@ export async function translateWithQuota(
     quota <= 0 ||
     typeof translator.measureInputUsage !== 'function'
   ) {
-    return translator.translate(text)
+    return normalizeTranslatedText(await translator.translate(text))
   }
 
   let usage = 0
   try {
     usage = await translator.measureInputUsage(text)
   } catch {
-    return translator.translate(text)
+    return normalizeTranslatedText(await translator.translate(text))
   }
-  if (usage <= quota) return translator.translate(text)
+  if (usage <= quota) {
+    return normalizeTranslatedText(await translator.translate(text))
+  }
 
-  const chunks = splitTextByLength(text, Math.max(1, Math.floor(text.length * (quota / usage))))
+  let maxChars = Math.max(1, Math.floor(text.length * (quota / usage)))
+  if (maxChars >= text.length) {
+    maxChars = Math.max(1, Math.floor(text.length / 2))
+  }
+  const { chunks, joinKinds } = splitTextForTranslatorQuota(text, maxChars)
   const parts: string[] = []
   for (const chunk of chunks) {
-    parts.push(await translator.translate(chunk))
+    parts.push(normalizeTranslatedText(await translator.translate(chunk)))
   }
-  return parts.join('')
+  return normalizeTranslatedText(joinTranslationChunks(parts, joinKinds))
 }
 
-function splitTextByLength(text: string, maxChars: number): string[] {
-  if (text.length <= maxChars) return [text]
-  const chunks: string[] = []
-  let remaining = text
-  while (remaining.length > maxChars) {
-    let cut = remaining.lastIndexOf('\n', maxChars)
-    if (cut < maxChars * 0.5) cut = remaining.lastIndexOf(' ', maxChars)
-    if (cut < maxChars * 0.5) cut = maxChars
-    chunks.push(remaining.slice(0, cut))
-    remaining = remaining.slice(cut)
-  }
-  if (remaining) chunks.push(remaining)
-  return chunks
-}
+export { normalizeTranslatedText, splitTextForTranslatorQuota } from '@/shared/translationText'
