@@ -32,6 +32,12 @@ import {
   type TranslatorInstance,
 } from '@/shared/streaming'
 import {
+  clampConcurrency,
+  estimateTranslatorConcurrency,
+  mapWithConcurrency,
+} from '@/shared/translationQueue'
+import { normalizeTranslatedText } from '@/shared/translationText'
+import {
   evictTranslatorPool,
   readTranslatorAvailability,
   resolveLanguageDetectorFactory,
@@ -606,8 +612,9 @@ interface LanguageDetectorInstance {
 }
 
 interface LanguageDetectorStatic {
-  availability: () => Promise<AvailabilityState>
+  availability: (opts?: { expectedInputLanguages?: string[] }) => Promise<AvailabilityState>
   create: (opts?: {
+    expectedInputLanguages?: string[]
     monitor?: (m: LanguageDetectorMonitor) => void
   }) => Promise<LanguageDetectorInstance>
 }
@@ -2975,18 +2982,20 @@ async function translateLineWithStreamingSupport(
       } catch {
         // ignore and fallback
       }
-      if (received && partial) return partial
-      const out = await translateWithQuota(translator, line)
+      if (received && partial) return normalizeTranslatedText(partial)
+      const out = normalizeTranslatedText(await translateWithQuota(translator, line))
       onPartial?.(out)
       return out
     }
     // 无流式或不满足阈值，则直接一次性
-    const out = await translateWithQuota(translator, line)
+    const out = normalizeTranslatedText(await translateWithQuota(translator, line))
     onPartial?.(out)
     return out
   }
   // 没有本地翻译器，使用主世界桥（不支持流式）
-  const bridged = await bridgeTranslate(line, sourceLanguage, targetLanguage)
+  const bridged = normalizeTranslatedText(
+    await bridgeTranslate(line, sourceLanguage, targetLanguage),
+  )
   onPartial?.(bridged)
   return bridged
 }
@@ -3107,45 +3116,59 @@ async function translateIntoElementPreservingNewlines(
   }
 }
 
+async function translateCachedLine(
+  translator: TranslatorInstance | null,
+  line: string,
+  sourceLanguage: LanguageCode,
+  targetLanguage: LanguageCode,
+): Promise<string> {
+  const lineKey = buildCacheKey(line, sourceLanguage, targetLanguage)
+  const cached = getCachedTranslation(lineKey)
+  if (cached) return cached
+
+  let pendingTranslation = pendingTranslationPromises.get(lineKey)
+  if (!pendingTranslation) {
+    pendingTranslation = (async () => {
+      const raw = translator
+        ? await translateWithQuota(translator, line)
+        : await bridgeTranslate(line, sourceLanguage, targetLanguage)
+      const result = normalizeTranslatedText(raw)
+      setCachedTranslation(lineKey, result)
+      return result
+    })()
+    pendingTranslationPromises.set(lineKey, pendingTranslation)
+  }
+  try {
+    return await pendingTranslation
+  } finally {
+    if (pendingTranslationPromises.get(lineKey) === pendingTranslation) {
+      pendingTranslationPromises.delete(lineKey)
+    }
+  }
+}
+
 async function translateTextPreservingNewlines(
   translator: TranslatorInstance | null,
   text: string,
   sourceLanguage: LanguageCode,
   targetLanguage: LanguageCode,
 ): Promise<string> {
-  // 按原始换行分段翻译，保证换行结构不被打乱
-  const lines = text.split(/\r?\n/)
-  const out: string[] = []
-  for (const line of lines) {
-    if (!line) {
-      out.push('')
-      continue
-    }
-    const lineKey = buildCacheKey(line, sourceLanguage, targetLanguage)
-    let translatedLine = getCachedTranslation(lineKey)
-    if (!translatedLine) {
-      let pendingTranslation = pendingTranslationPromises.get(lineKey)
-      if (!pendingTranslation) {
-        pendingTranslation = (async () => {
-          const result = translator
-            ? await translator.translate(line)
-            : await bridgeTranslate(line, sourceLanguage, targetLanguage)
-          setCachedTranslation(lineKey, result)
-          return result
-        })()
-        pendingTranslationPromises.set(lineKey, pendingTranslation)
-      }
-      try {
-        translatedLine = await pendingTranslation
-      } finally {
-        if (pendingTranslationPromises.get(lineKey) === pendingTranslation) {
-          pendingTranslationPromises.delete(lineKey)
-        }
-      }
-    }
-    out.push(translatedLine)
+  if (!text) return ''
+  if (!/[\r\n]/.test(text)) {
+    return translateCachedLine(translator, text, sourceLanguage, targetLanguage)
   }
-  return out.join('\n')
+
+  const lines = text.split(/\r?\n/)
+  const concurrency = clampConcurrency(
+    Math.min(estimateTranslatorConcurrency(), lines.length),
+    1,
+    8,
+  )
+  const translatedLines = await mapWithConcurrency(lines, concurrency, async (line) => {
+    if (!line) return ''
+    return translateCachedLine(translator, line, sourceLanguage, targetLanguage)
+  })
+  return translatedLines.join('\n')
 }
 
 async function translateCurrentPendingText(
@@ -4706,6 +4729,13 @@ function canonicalizeLanguageForTranslator(lang: LanguageCode): LanguageCode {
   return primarySubtag(lang) === 'zh' ? canonicalChineseLanguageVariant(lang) : lang
 }
 
+function buildDetectorExpectedInputLanguages(): string[] {
+  const langs = new Set<string>(['en', 'zh-CN', 'ja', 'ko', 'fr', 'de', 'es'])
+  const htmlLang = document.documentElement.getAttribute('lang')?.trim()
+  if (htmlLang) langs.add(canonicalizeLanguageForTranslator(htmlLang))
+  return Array.from(langs)
+}
+
 function isGenericChineseLanguage(lang: string): boolean {
   return lang.trim().toLowerCase() === 'zh'
 }
@@ -4784,8 +4814,10 @@ async function getOrCreateLanguageDetector(
   if (!api) throw new Error('Language Detector API unavailable')
   const cached = window.__nativeLanguageDetector
   if (cached) return cached
+  const expectedInputLanguages = buildDetectorExpectedInputLanguages()
   let lastPct = -1
   const detector = await api.create({
+    expectedInputLanguages,
     monitor(m) {
       if (!onProgress) return
       m.addEventListener('downloadprogress', (e) => {
